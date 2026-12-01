@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote Browser</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; gap: 6px; padding: 6px; background: #222; direction: ltr; }
+  #bar button { background: #333; color: #eee; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 16px; }
+  #bar button:hover { background: #444; }
+  #url { flex: 1; background: #111; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 6px 10px; font-size: 15px; }
+  #wrap { flex: 1; overflow: auto; }
+  canvas { display: block; width: 100%; height: auto; background: #fff; outline: none; cursor: default; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="back" title="Back">&larr;</button>
+  <button id="fwd" title="Forward">&rarr;</button>
+  <button id="reload" title="Reload">&#8635;</button>
+  <input id="url" placeholder="Enter URL or search" spellcheck="false" autocomplete="off">
+</div>
+<div id="wrap"><canvas id="cv" width="1280" height="800" tabindex="0"></canvas></div>
+
+<script>
+const W = 1280, H = 800;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const urlEl = document.getElementById('url');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ----- frames: several requests in flight at once, so network round-trips overlap -----
+let next = 0, drawn = 0;
+async function worker() {
+  for (;;) {
+    const k = next === 0 ? 0 : next++;
+    try {
+      for (;;) {
+        const r = await fetch('frame?n=' + k + '&t=' + Date.now(), { cache: 'no-store' });
+        if (r.status === 204) continue;               // nothing new yet: ask for the same frame again
+        if (!r.ok) throw new Error(r.status);
+        const buf = await r.arrayBuffer();
+        const s = new DataView(buf).getUint32(0);
+        if (k === 0 || next === 0) next = Math.max(next, s + 1);
+        if (s > drawn) {
+          const bmp = await createImageBitmap(new Blob([buf.slice(4)], { type: 'image/jpeg' }));
+          if (s > drawn) { drawn = s; ctx.drawImage(bmp, 0, 0, W, H); }
+          bmp.close();
+        }
+        break;
+      }
+    } catch (e) { await sleep(1000); if (k) next = Math.max(next, k); }
+  }
+}
+(async () => {
+  // first request fetches the newest frame and sets the counter; then start the parallel workers
+  const r = await fetch('frame?n=0&t=' + Date.now(), { cache: 'no-store' }).catch(() => null);
+  if (r && r.ok) {
+    const buf = await r.arrayBuffer(); const s = new DataView(buf).getUint32(0);
+    next = s + 1; drawn = s;
+    const bmp = await createImageBitmap(new Blob([buf.slice(4)], { type: 'image/jpeg' })); ctx.drawImage(bmp, 0, 0, W, H); bmp.close();
+  } else next = 1;
+  for (let i = 0; i < 4; i++) worker();
+})();
+setInterval(async () => {
+  try { const t = await (await fetch('url?t=' + Date.now(), { cache: 'no-store' })).text(); if (t && document.activeElement !== urlEl) urlEl.value = t; } catch {}
+}, 1500);
+
+// ----- input: batched POSTs, one in flight at a time -----
+let queue = [], flushing = false;
+const send = (o) => {
+  if (o.t === 'mouse' && o.type === 'mouseMoved') queue = queue.filter((q) => !(q.t === 'mouse' && q.type === 'mouseMoved'));
+  queue.push(o);
+};
+setInterval(async () => {
+  if (flushing || !queue.length) return;
+  flushing = true;
+  const batch = queue; queue = [];
+  try { await fetch('in', { method: 'POST', body: JSON.stringify(batch), keepalive: true }); }
+  catch (e) { queue = batch.concat(queue); }
+  flushing = false;
+}, 40);
+
+// ----- toolbar -----
+document.getElementById('back').onclick = () => send({ t: 'back' });
+document.getElementById('fwd').onclick = () => send({ t: 'forward' });
+document.getElementById('reload').onclick = () => send({ t: 'reload' });
+urlEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { send({ t: 'nav', url: urlEl.value }); cv.focus(); }
+});
+
+// ----- mouse -----
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: Math.round((e.clientX - r.left) * W / r.width), y: Math.round((e.clientY - r.top) * H / r.height) };
+}
+const mods = (e) => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+const btn = (b) => ['left', 'middle', 'right'][b] || 'none';
+
+cv.addEventListener('mousedown', (e) => {
+  cv.focus();
+  send({ t: 'mouse', type: 'mousePressed', ...pos(e), button: btn(e.button), buttons: e.buttons, clickCount: e.detail || 1, mods: mods(e) });
+  e.preventDefault();
+});
+cv.addEventListener('mouseup', (e) => {
+  send({ t: 'mouse', type: 'mouseReleased', ...pos(e), button: btn(e.button), buttons: e.buttons, clickCount: e.detail || 1, mods: mods(e) });
+  e.preventDefault();
+});
+let lastMove = 0;
+cv.addEventListener('mousemove', (e) => {
+  const n = performance.now();
+  if (n - lastMove < 30) return;
+  lastMove = n;
+  send({ t: 'mouse', type: 'mouseMoved', ...pos(e), button: 'none', buttons: e.buttons, mods: mods(e) });
+});
+cv.addEventListener('wheel', (e) => {
+  send({ t: 'wheel', ...pos(e), dx: e.deltaX, dy: e.deltaY });
+  e.preventDefault();
+}, { passive: false });
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ----- keyboard -----
+const isPaste = (e) => (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v';
+function sendKey(dir, e) {
+  let text = '';
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) text = e.key;
+  else if (e.key === 'Enter') text = '\r';
+  const cmd = { a: 'selectAll', c: 'copy', x: 'cut' }[e.key.toLowerCase()];
+  send({ t: 'key', dir, key: e.key, code: e.code, vk: e.keyCode, mods: mods(e), text,
+         cmd: (e.ctrlKey || e.metaKey) && dir === 'down' ? cmd : undefined });
+}
+cv.addEventListener('keydown', (e) => { if (isPaste(e)) return; sendKey('down', e); e.preventDefault(); });
+cv.addEventListener('keyup', (e) => { if (isPaste(e)) return; sendKey('up', e); e.preventDefault(); });
+document.addEventListener('paste', (e) => {
+  if (document.activeElement === urlEl) return;
+  send({ t: 'text', text: e.clipboardData.getData('text') });
+  e.preventDefault();
+});
+</script>
+</body>
+</html>
